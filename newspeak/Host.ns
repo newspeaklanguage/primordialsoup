@@ -132,7 +132,8 @@ class Host usingPlatform: p = (
 		| status |
 		status:: [ response at: 'status' ] on: Exception do: [:e | nil ].
 		(isSuccessStatus: status) ifFalse: [ ^failBlock value ].
-		response json then: [:cfg |
+		promise: response json
+			then: [:cfg |
 				[ acceptConfig: cfg base: base ifUnusable: failBlock ] on: Exception
 					do: [:e | failBlock value ].
 				nil
@@ -313,7 +314,8 @@ class Host usingPlatform: p = (
 		jsPromise:: [ global fetch: base , '/_ns/config' ] on: Exception
 			do: [:e | nil ].
 		jsPromise isNil ifTrue: [ ^failBlock value ].
-		jsPromise then: [:response |
+		promise: jsPromise
+			then: [:response |
 				[ acceptResponse: response from: base ifUnusable: failBlock ] on: Exception
 					do: [:e | failBlock value ].
 				nil
@@ -322,6 +324,12 @@ class Host usingPlatform: p = (
 				[ failBlock value ] on: Exception do: [:e2 | nil ].
 				nil
 			]
+	)
+	promise: jsPromise <Alien[Promise]> then: fulfilled <[:Object | Object]> onError: broken <[:Object | Object]> = (
+		(* jsPromise then: fulfilled onError: broken, with reactions that let go of each other when one runs (js once:or:), since the host calls at most one: on Eurasia a reaction the host keeps would otherwise keep all it reaches alive for good (EURASIA_EXPAT_LIFETIME_DESIGN_2026-12-02.md, section 3.3). *)
+		
+		| reactions = js once: fulfilled or: broken. |
+		^jsPromise then: reactions first onError: reactions last
 	)
 	public serviceOrigin ^<String | UndefinedObject> = (
 		(* Where this host's /_ns services live once discovery has settled: '' for
@@ -348,7 +356,8 @@ class Host usingPlatform: p = (
 				^breakQuietly: r with: 'HTTP ' , (statusLabel: status) , ' fetching ' , url
 			].
 		body:: wantBytes ifTrue: [ response arrayBuffer ] ifFalse: [ response text ].
-		body then: [:b |
+		promise: body
+			then: [:b |
 				fulfillQuietly: r with: b.
 				nil
 			]
@@ -372,7 +381,8 @@ class Host usingPlatform: p = (
 		jsPromise isNil ifTrue: [
 				^breakQuietly: r with: 'fetch could not start for ' , url
 			].
-		jsPromise then: [:response |
+		promise: jsPromise
+			then: [:response |
 				[ settleFetch: r from: response url: url bytes: wantBytes ] on: Exception
 					do: [:e | breakQuietly: r with: (describeJS: e) ].
 				nil
