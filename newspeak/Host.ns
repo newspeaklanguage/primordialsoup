@@ -14,6 +14,7 @@ class Host usingPlatform: p = (
 	lazy public fetcher = Fetcher new.
 	lazy private global = js global.
 	lazy public performer = Performer new.
+	lazy private settingsStore ::= (* Every consumer's settings in the image, as pairs {full name. value}, a tuple replaced on each change: a lazy slot sees only the module's slots, none of which gives a collection class, and an eager one could not be added to a live module. *) {}.
 	public class Fetcher new = (
 		(* An attenuated web-read capability: hand an application this object instead of platform js. It can GET a URL and nothing else. Results are Newspeak promises - fulfilled with the response body text, broken with a legible reason. *)
 		
@@ -122,6 +123,55 @@ class Host usingPlatform: p = (
 			^performText: request via: op
 		)
 	) : ()
+	public class Secrets prefix: p <String> = (
+		(* An attenuated secrets capability (NATIVE_TEXT_EDITING_DESIGN_2026-12-03.md, section 5.1, services topic by topic): a consumer is handed the secrets under its own prefix (AI_IDE_Support its providers' API keys, ns_ai_apikey_; Repositories its git tokens, ns_vcs_pat_) and can reach no others. On the web they are kept in localStorage under prefix , key, as before there was a service, so stored secrets carry over; natively (NativeHost) in the macOS Keychain. A missing secret is nil; a failure to read or write is signalled, for the consumer to log (never the secret). *)
+		
+		|
+			private prefix <String> = p.
+		|
+	) (
+		public at: key <String> ^<String | UndefinedObject> = (
+			| raw |
+			raw:: js localStorage getItem: prefix , key.
+			(raw isNil or: [ raw isKindOfString not ]) ifTrue: [ ^nil ].
+			^raw
+		)
+		public at: key <String> put: secret <String> = (
+			js localStorage setItem: prefix , key to: secret
+		)
+		public removeKey: key <String> = (
+			js localStorage removeItem: prefix , key
+		)
+	) : ()
+	public class Settings prefix: p <String> = (
+		(* The settings under prefix (NATIVE_TEXT_EDITING_DESIGN_2026-12-03.md, section 5.1: settings are objects in the image), as NativeHost's are, and written through to localStorage under prefix , key (the names used before there was a service), so that a reload, which starts a fresh image on psoup, keeps them: one not yet in the image is read from localStorage. Strings by name; a missing one is nil. A failure to write to localStorage is signalled, for the consumer to log, after the image has the value. *)
+		
+		|
+			private prefix <String> = p.
+		|
+	) (
+		public at: key <String> ^<String | UndefinedObject> = (
+			| full raw |
+			full:: prefix , key.
+			settingsStore do: [:pair | (pair at: 1) = full ifTrue: [ ^pair at: 2 ] ].
+			raw:: [ js localStorage getItem: full ] on: Exception do: [:e | nil ].
+			(raw isNil or: [ raw isKindOfString not ]) ifTrue: [ ^nil ].
+			settingsStore:: settingsStore , {{full. raw. }. }.
+			^raw
+		)
+		public at: key <String> put: value <String> = (
+			| full |
+			full:: prefix , key.
+			settingsStore:: (settingsStore reject: [:pair | (pair at: 1) = full ]) , {{full. value. }. }.
+			js localStorage setItem: full to: value
+		)
+		public removeKey: key <String> = (
+			| full |
+			full:: prefix , key.
+			settingsStore:: settingsStore reject: [:pair | (pair at: 1) = full ].
+			js localStorage removeItem: full
+		)
+	) : ()
 	acceptConfig: cfg <Alien> base: base <String> ifUnusable: failBlock <[]> = (
 		(versionOf: cfg) = 1 ifFalse: [ ^failBlock value ].
 		configAlien:: cfg.
@@ -219,6 +269,11 @@ class Host usingPlatform: p = (
 				^'http://localhost:8080'
 			].
 		^raw
+	)
+	public draftsRepository = (
+		(* None: in the browser the IDE keeps its drafts repository itself, with isomorphic-git (NativeHost's is real git). *)
+		
+		^nil
 	)
 	ensureProbe = (
 		(* Fetch /_ns/config once, on first use: the page origin first (the contract), the dev front door second. Every failure path converges on finishProbe with configAlien still nil - fail closed, never an error. *)
@@ -331,6 +386,11 @@ class Host usingPlatform: p = (
 		| reactions = js once: fulfilled or: broken. |
 		^jsPromise then: reactions first onError: reactions last
 	)
+	public secretsFor: prefix <String> ^<Secrets> = (
+		(* The secrets under prefix, and only those. *)
+		
+		^Secrets prefix: prefix
+	)
 	public serviceOrigin ^<String | UndefinedObject> = (
 		(* Where this host's /_ns services live once discovery has settled: '' for
    the page origin (the contract), a base URL for the dev fallback, nil while
@@ -340,6 +400,11 @@ class Host usingPlatform: p = (
 		ensureProbe.
 		configAlien isNil ifTrue: [ ^nil ].
 		^serviceBase
+	)
+	public settingsFor: prefix <String> ^<Settings> = (
+		(* The settings under prefix, and only those. *)
+		
+		^Settings prefix: prefix
 	)
 	settleFetch: r <Resolver> from: response <Alien> url: url <String> = (
 		^settleFetch: r from: response url: url bytes: false
