@@ -4,6 +4,8 @@ class Host usingPlatform: p = (
 	|
 		private js = p js.
 		private Resolver = p actors Resolver.
+		private List = p collections List.
+		private Map = p collections Map.
 		private readyBlocks = p collections List new.
 		private configKnown <Boolean> ::= false.
 		private probeInFlight <Boolean> ::= false.
@@ -15,6 +17,7 @@ class Host usingPlatform: p = (
 	lazy private global = js global.
 	lazy public performer = Performer new.
 	lazy private settingsStore ::= (* Every consumer's settings in the image, as pairs {full name. value}, a tuple replaced on each change: a lazy slot sees only the module's slots, none of which gives a collection class, and an eager one could not be added to a live module. *) {}.
+	lazy public zip = (* The zip service (ZipService): JSZip's, as every host gives one (NativeHost's is the Zip module). *) ZipService new.
 	public class Fetcher new = (
 		(* An attenuated web-read capability: hand an application this object instead of platform js. It can GET a URL and nothing else. Results are Newspeak promises - fulfilled with the response body text, broken with a legible reason. *)
 		
@@ -172,6 +175,162 @@ class Host usingPlatform: p = (
 			js localStorage removeItem: full
 		)
 	) : ()
+	public class ZipArchive new = (
+		(* A zip read by JSZip (ZipService read:), unzipped whole: its entries in order, by name. *)
+		
+		|
+			public entries = List new.
+			byName = Map new.
+		|
+	) (
+		public add: e = (
+			entries add: e.
+			byName at: e name put: e
+		)
+		public entryNamed: name <String> = (
+			^byName at: name ifAbsent: [ nil ]
+		)
+		public entryNamed: name <String> ifAbsent: absent = (
+			^byName at: name ifAbsent: absent
+		)
+		public namesUnder: folder <String> ^<List[String]> = (
+			(* The names of the entries in folder (a name ending in /), at any depth. *)
+			
+			| out = List new. |
+			entries do: [:e |
+					(e name size > folder size and: [
+							(e name copyFrom: 1 to: folder size) = folder
+						]) ifTrue: [ out add: e name ]
+				].
+			^out
+		)
+	) : ()
+	public class ZipArchiveWriter new = (
+		(* A zip to be written by JSZip: files and folders added in order; bytes answers a promise of the zip, its files deflated. *)
+		
+		|
+			jsz = (global at: #JSZip) new.
+		|
+	) (
+		public add: name <String> bytes: b = (
+			(* A file called name (a path, with /), holding the host bytes b. *)
+			
+			jsz file: name contents: b
+		)
+		public add: name <String> string: s <String> = (
+			(* A file called name holding the UTF-8 bytes of s. *)
+			
+			jsz file: name contents: s
+		)
+		public addFolder: name <String> = (
+			jsz folder: name
+		)
+		public bytes ^<Promise> = (
+			(* A promise of the zip's bytes, a Uint8Array. *)
+			
+			| r = Resolver new. options = (global at: #Object) new. |
+			options at: 'type' put: 'uint8array'.
+			options at: 'compression' put: 'DEFLATE'.
+			promise: (jsz generateAsync: options)
+				then: [:b |
+					fulfillQuietly: r with: b.
+					nil
+				]
+				onError: [:ex |
+					breakQuietly: r with: 'Could not write a zip: ' , ex printString.
+					nil
+				].
+			^r promise
+		)
+	) : ()
+	public class ZipEntry named: n <String> directory: d <Boolean> bytes: b = (
+		(* An entry of a ZipArchive: its name, whether it is a folder, and its bytes (a Uint8Array; nil for a folder); string is their UTF-8 text. *)
+		
+		|
+			public name <String> = n.
+			public isDirectory <Boolean> = d.
+			public bytes = b.
+		|
+	) (
+		public size ^<Integer> = (
+			^bytes isNil ifTrue: [ 0 ] ifFalse: [ bytes at: #length ]
+		)
+		public string ^<String> = (
+			bytes isNil ifTrue: [ ^'' ].
+			^(global at: #TextDecoder) new decode: bytes
+		)
+	) : ()
+	public class ZipService new = (
+		(* The zip service on the web (Gilad, 2026-12-10: zip is a host service, with one protocol on every host; NativeHost's is the Zip module): JSZip, the page's. read: answers a promise of a ZipArchive, unzipped whole, each entry as bytes; writer a ZipArchiveWriter, whose bytes answers a promise of the zip. Host bytes here are Uint8Arrays, and read: takes anything JSZip reads (an ArrayBuffer, a Blob or File too). The continuations run in JavaScript's callbacks, so nothing there signals or returns (^): a failure breaks the promise. *)
+		
+	) (
+		expand: jsz into: r <Resolver> = (
+			| names = List new. directories = List new. promises = List new. all |
+			jsz forEach: [:path :zo |
+					| directory = (zo at: #dir) = true. |
+					names add: (nameOf: zo).
+					directories add: directory.
+					promises add: (directory ifTrue: [ nil ]
+							ifFalse: [ zo async: 'uint8array' ]).
+					nil
+				].
+			all:: (global at: #Array) new: promises size.
+			0 to: promises size - 1 do: [:i | all at: i put: (promises at: i + 1) ].
+			promise: ((global at: #Promise) all: all)
+				then: [:values |
+					| archive |
+					archive:: [
+						| a = ZipArchive new. |
+						1 to: names size
+							do: [:i |
+								a add: (ZipEntry named: (names at: i)
+										directory: (directories at: i)
+										bytes: (values at: i - 1))
+							].
+						a
+					] on: Error
+						do: [:e |
+							breakQuietly: r with: 'Error reading a zip: ' , e printString.
+							nil
+						].
+					archive isNil ifFalse: [ fulfillQuietly: r with: archive ].
+					nil
+				]
+				onError: [:ex |
+					breakQuietly: r with: 'Error reading a zip: ' , ex printString.
+					nil
+				]
+		)
+		nameOf: zo ^<String> = (
+			(* A JSZip entry's name: its original one, which JSZip sets only for some zips, or else its name. *)
+			
+			| raw = zo at: #unsafeOriginalName. |
+			^raw isKindOfString ifTrue: [ raw ] ifFalse: [ zo at: #name ]
+		)
+		public read: bytes ^<Promise> = (
+			(* A promise of the archive whose bytes are bytes, or broken saying why it cannot be read. *)
+			
+			| r = Resolver new. jszip |
+			jszip:: [ global at: #JSZip ] on: Exception do: [:e | nil ].
+			jszip isNil ifTrue: [
+					breakQuietly: r with: 'This page has no JSZip, so it cannot read zips'.
+					^r promise
+				].
+			promise: (jszip loadAsync: bytes)
+				then: [:jsz |
+					expand: jsz into: r.
+					nil
+				]
+				onError: [:ex |
+					breakQuietly: r with: 'Not a readable zip: ' , ex printString.
+					nil
+				].
+			^r promise
+		)
+		public writer ^<ZipArchiveWriter> = (
+			^ZipArchiveWriter new
+		)
+	) : ()
 	acceptConfig: cfg <Alien> base: base <String> ifUnusable: failBlock <[]> = (
 		(versionOf: cfg) = 1 ifFalse: [ ^failBlock value ].
 		configAlien:: cfg.
@@ -206,6 +365,22 @@ class Host usingPlatform: p = (
 	)
 	public busAvailable ^<Boolean> = (
 		^boolFor: 'bus'
+	)
+	public bytesOfChosenFile: f ^<Promise> = (
+		(* A promise of the host bytes (a Uint8Array) of a file the user chose (the browser's File, as FileChooserFragment gives it), as every host answers it; broken saying why it cannot be read. *)
+		
+		| r = Resolver new. |
+		promise: f arrayBuffer
+			then: [:buffer |
+				fulfillQuietly: r with: ((global at: #Uint8Array) new: buffer).
+				nil
+			]
+			onError: [:ex |
+				breakQuietly: r
+					with: 'Could not read ' , (f at: #name) printString , ': ' , ex printString.
+				nil
+			].
+		^r promise
 	)
 	croquetField: key <String> ^<String | UndefinedObject> = (
 		ensureProbe.
@@ -347,6 +522,11 @@ class Host usingPlatform: p = (
 	public gitAvailable ^<Boolean> = (
 		^boolFor: 'git'
 	)
+	public imagePathFor: name <String> ^<String> = (
+		(* Where a saved image named name goes: in the browser the page keeps it under its name, so the name itself. NativeHost answers a file. *)
+		
+		^name
+	)
 	isSuccessStatus: status ^<Boolean> = (
 		status isNil ifTrue: [ ^false ].
 		^status >= 200 and: [ status < 400 ]
@@ -385,6 +565,33 @@ class Host usingPlatform: p = (
 		
 		| reactions = js once: fulfilled or: broken. |
 		^jsPromise then: reactions first onError: reactions last
+	)
+	public saveBytes: bytes suggestedName: name <String> ^<Promise[String]> = (
+		(* Save bytes (host bytes: a Uint8Array, as the zip service writes them) to a file the user names in the browser's Save dialog, name suggested (the page's safeDownloadBlob: showSaveFilePicker where there is one, else a download), as NativeHost does in the system's. Answers a promise of the name, broken with 'canceled' if the dialog is dismissed, or with what went wrong. *)
+		
+		| r = Resolver new. parts blob |
+		parts:: (global at: #Array) new: 1.
+		parts at: 0 put: bytes.
+		blob:: (global at: #Blob) new: parts.
+		promise: (global safeDownloadBlob: name blob: blob)
+			then: [:outcome |
+				(outcome at: #success) = true ifTrue: [
+						(outcome at: #message) isKindOfString ifTrue: [
+								breakQuietly: r with: 'canceled'
+							]
+							ifFalse: [ fulfillQuietly: r with: name ]
+					]
+					ifFalse: [
+						breakQuietly: r
+							with: 'Could not save ' , name , ': ' , (outcome at: #error) printString
+					].
+				nil
+			]
+			onError: [:ex |
+				breakQuietly: r with: 'Could not save ' , name , ': ' , ex printString.
+				nil
+			].
+		^r promise
 	)
 	public secretsFor: prefix <String> ^<Secrets> = (
 		(* The secrets under prefix, and only those. *)
@@ -472,6 +679,22 @@ class Host usingPlatform: p = (
 	statusLabel: status ^<String> = (
 		status isNil ifTrue: [ ^'(no status)' ].
 		^status printString
+	)
+	public textOfChosenFile: f ^<Promise[String]> = (
+		(* A promise of the text (UTF-8) of a file the user chose, as every host answers it. *)
+		
+		| r = Resolver new. |
+		promise: f text
+			then: [:t |
+				fulfillQuietly: r with: t.
+				nil
+			]
+			onError: [:ex |
+				breakQuietly: r
+					with: 'Could not read ' , (f at: #name) printString , ': ' , ex printString.
+				nil
+			].
+		^r promise
 	)
 	versionOf: cfg <Alien> = (
 		^[
