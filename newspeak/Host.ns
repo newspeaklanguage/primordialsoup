@@ -567,11 +567,13 @@ class Host usingPlatform: p = (
 		^jsPromise then: reactions first onError: reactions last
 	)
 	public saveBytes: bytes suggestedName: name <String> ^<Promise[String]> = (
-		(* Save bytes (host bytes: a Uint8Array, as the zip service writes them) to a file the user names in the browser's Save dialog, name suggested (the page's safeDownloadBlob: showSaveFilePicker where there is one, else a download), as NativeHost does in the system's. Answers a promise of the name, broken with 'canceled' if the dialog is dismissed, or with what went wrong. *)
+		(* Save bytes (host bytes: a Uint8Array, as the zip service writes them; or a ByteArray, as VictoryFuel's snapshotter makes them, copied into one) to a file the user names in the browser's Save dialog, name suggested (the page's safeDownloadBlob: showSaveFilePicker where there is one, else a download), as NativeHost does in the system's. Answers a promise of the name, broken with 'canceled' if the dialog is dismissed, with 'needs confirmation' if the browser refuses because no click allows it now (a save must come soon after one: the caller asks the user, and saves again from the click that answers), or with what went wrong. *)
 		
 		| r = Resolver new. parts blob |
 		parts:: (global at: #Array) new: 1.
-		parts at: 0 put: bytes.
+		parts at: 0
+			put: (bytes isKindOfByteArray ifTrue: [ uint8ArrayFrom: bytes ]
+				ifFalse: [ bytes ]).
 		blob:: (global at: #Blob) new: parts.
 		promise: (global safeDownloadBlob: name blob: blob)
 			then: [:outcome |
@@ -582,8 +584,13 @@ class Host usingPlatform: p = (
 							ifFalse: [ fulfillQuietly: r with: name ]
 					]
 					ifFalse: [
-						breakQuietly: r
-							with: 'Could not save ' , name , ': ' , (outcome at: #error) printString
+						({'SecurityError'. 'NotAllowedError'. } includes: (outcome at: #error)) ifTrue: [
+								breakQuietly: r with: 'needs confirmation'
+							]
+							ifFalse: [
+								breakQuietly: r
+									with: 'Could not save ' , name , ': ' , (outcome at: #error) printString
+							]
 					].
 				nil
 			]
@@ -592,6 +599,11 @@ class Host usingPlatform: p = (
 				nil
 			].
 		^r promise
+	)
+	public saveText: text <String> suggestedName: name <String> ^<Promise[String]> = (
+		(* Save text, as UTF-8, to a file the user names, name suggested, as saveBytes:suggestedName: saves bytes (a Blob made of a string holds its UTF-8): every host saves text so. *)
+		
+		^saveBytes: text suggestedName: name
 	)
 	public secretsFor: prefix <String> ^<Secrets> = (
 		(* The secrets under prefix, and only those. *)
@@ -695,6 +707,13 @@ class Host usingPlatform: p = (
 				nil
 			].
 		^r promise
+	)
+	uint8ArrayFrom: bytes <ByteArray> = (
+		(* A Uint8Array holding bytes. *)
+		
+		| a = (global at: #Uint8Array) new: bytes size. |
+		1 to: bytes size do: [:i | a at: i - 1 put: (bytes at: i) ].
+		^a
 	)
 	versionOf: cfg <Alien> = (
 		^[
