@@ -4,6 +4,7 @@ class Host usingPlatform: p = (
 	|
 		private js = p js.
 		private Resolver = p actors Resolver.
+		private Promise = p actors Promise.
 		private List = p collections List.
 		private Map = p collections Map.
 		private readyBlocks = p collections List new.
@@ -14,6 +15,7 @@ class Host usingPlatform: p = (
 	|
 ) (
 	lazy public fetcher = Fetcher new.
+	lazy public git = (* The git service, as every host gives it (platform host git, HOST_GIT_SERVICE_DESIGN_2026-12-10.md): isomorphic-git over LightningFS in the browser (GitService). *) GitService new.
 	lazy private global = js global.
 	lazy public performer = Performer new.
 	lazy private settingsStore ::= (* Every consumer's settings in the image, as pairs {full name. value}, a tuple replaced on each change: a lazy slot sees only the module's slots, none of which gives a collection class, and an eager one could not be added to a live module. *) {}.
@@ -56,6 +58,580 @@ class Host usingPlatform: p = (
 	   this capability does not know what is in it. *)
 			
 			^fetchTextFor: url headers: hdrs body: body
+		)
+	) : ()
+	public class GitRepository store: sn <String> dir: d <String> fs: fileSystem = (
+		(* A repository of the host's git service in the browser (HOST_GIT_SERVICE_DESIGN_2026-12-10.md), with the protocol every host's has: isomorphic-git over a LightningFS store (IndexedDB), its working tree in dir. Every operation answers a Newspeak promise of Newspeak values, broken with a legible reason. The remote is reached through the front door's /_ns/git; a call's token reaches isomorphic-git's onAuth for that call only. *)
+		
+		|
+			public storeName <String> = sn.
+			private dir <String> = d.
+			private fs = fileSystem.
+		|
+	) (
+		public add: paths <List[String]> ^<Promise> = (
+			paths isEmpty ifTrue: [ ^Promise fulfilled: nil ].
+			^settle: [
+					| o = options. |
+					o at: 'filepath' put: (jsArrayOf: paths).
+					git add: o
+				]
+				mapping: [:r | nil ]
+		)
+		allFilesUnder: paths <List[String]> ^<Promise[List]> = (
+			| r = Resolver new. out = List new. left ::= paths size. |
+			left = 0 ifTrue: [
+					r fulfill: out.
+					^r promise
+				].
+			paths do: [:p |
+					Promise when: (filesUnder: (p = '.' ifTrue: [ '' ] ifFalse: [ p ]))
+						fulfilled: [:fs1 |
+							fs1 do: [:f | out add: f ].
+							left:: left - 1.
+							left = 0 ifTrue: [ fulfillQuietly: r with: out ]
+						]
+						broken: [:why | breakQuietly: r with: why ]
+				].
+			^r promise
+		)
+		auth: o token: token = (
+			token isNil ifTrue: [ ^self ].
+			o at: 'onAuth'
+				put: [:url :previous |
+					| cred = (global at: #Object) new. |
+					cred at: 'username' put: 'x-access-token'.
+					cred at: 'password' put: token.
+					cred
+				]
+		)
+		public changesUnder: paths <List[String]> ^<Promise[List]> = (
+			(* What changed in the working tree under paths against HEAD ({path. 'added' | 'modified' | 'removed'} each, as isomorphic-git's status matrix says); everything there added when there is no HEAD; none under no paths (isomorphic-git's statusMatrix answers undefined for no filepaths). *)
+			
+			| r o |
+			paths isEmpty ifTrue: [ ^Promise fulfilled: List new ].
+			r:: Resolver new.
+			o:: options.
+			o at: 'filepaths' put: (jsArrayOf: paths).
+			promise: (git statusMatrix: o)
+				then: [:matrix |
+					| out = List new. |
+					0 to: (matrix at: 'length') - 1
+						do: [:i |
+							| row = matrix at: i. h = row at: 1. w = row at: 2. path = row at: 0. |
+							(h = 0 and: [ w > 0 ]) ifTrue: [ out add: {path. 'added'. } ].
+							(h = 1 and: [ w = 2 ]) ifTrue: [ out add: {path. 'modified'. } ].
+							(h = 1 and: [ w = 0 ]) ifTrue: [ out add: {path. 'removed'. } ]
+						].
+					fulfillQuietly: r with: out.
+					nil
+				]
+				onError: [:e |
+					Promise when: (allFilesUnder: paths)
+						fulfilled: [:files |
+							fulfillQuietly: r with: (files collect: [:p | {p. 'added'. } ])
+						]
+						broken: [:why | breakQuietly: r with: why ].
+					nil
+				].
+			^r promise
+		)
+		public checkout: ref <String> ^<Promise> = (
+			^settle: [
+					| o = options. |
+					o at: 'ref' put: ref.
+					o at: 'force' put: true.
+					git checkout: o
+				]
+				mapping: [:r | nil ]
+		)
+		public clone: url <String> branch: branch <String | UndefinedObject> depth: depth <Integer | UndefinedObject> token: token <String | UndefinedObject> ^<Promise> = (
+			^Promise when: (mkdirs: dir)
+				fulfilled: [:made |
+					settle: [
+							| o = remoteOptions: url token: token. |
+							o at: 'singleBranch' put: true.
+							branch isNil ifFalse: [ o at: 'ref' put: branch ].
+							depth isNil ifFalse: [ o at: 'depth' put: depth ].
+							git clone: o
+						]
+						mapping: [:r | nil ]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		collect: path <String> prefix: prefix <String> into: out <List> ^<Promise> = (
+			(* Add the files under path to out, named by prefix and their path under path; nothing if path is not a directory. *)
+			
+			| r = Resolver new. |
+			promise: (fsPromises readdir: path)
+				then: [:entries |
+					| names = List new. |
+					0 to: (entries at: 'length') - 1 do: [:i | names add: (entries at: i) ].
+					Promise when: (collectEach: names from: path prefix: prefix into: out)
+						fulfilled: [:done | fulfillQuietly: r with: nil ]
+						broken: [:why | breakQuietly: r with: why ].
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^r promise
+		)
+		collectEach: names <List[String]> from: path <String> prefix: prefix <String> into: out <List> ^<Promise> = (
+			(* One name after another, so that the order is the directory's. *)
+			
+			| name |
+			names isEmpty ifTrue: [ ^Promise fulfilled: nil ].
+			name:: names removeFirst.
+			(prefix isEmpty and: [ name = '.git' ]) ifTrue: [
+					^collectEach: names from: path prefix: prefix into: out
+				].
+			^Promise when: (isDirectoryPath: path , '/' , name)
+				fulfilled: [:isDir |
+					isDir ifTrue: [
+							Promise when: (collect: path , '/' , name
+									prefix: prefix , name , '/'
+									into: out)
+								fulfilled: [:done |
+									collectEach: names from: path prefix: prefix into: out
+								]
+								broken: [:why | Promise broken: why ]
+						]
+						ifFalse: [
+							out add: prefix , name.
+							collectEach: names from: path prefix: prefix into: out
+						]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		public commit: message <String> author: name <String> email: email <String> ^<Promise[String]> = (
+			(* Commit what is staged; the first commit, with no parent, when there is no HEAD yet. *)
+			
+			^Promise when: (resolveRef: 'HEAD')
+				fulfilled: [:head |
+					settle: [
+							| o = options. a = (global at: #Object) new. |
+							a at: 'name' put: name.
+							a at: 'email' put: email.
+							o at: 'message' put: message.
+							o at: 'author' put: a.
+							head isNil ifTrue: [ o at: 'parent' put: (global at: #Array) new ].
+							git commit: o
+						]
+						mapping: [:sha | sha ]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		entryOf: e = (
+			(* A log entry of isomorphic-git's: oid, author, email, timestamp (seconds), parents, message. *)
+			
+			| c = e at: 'commit'. a = c at: 'author'. entry = Map new. parents = List new. ps = c at: 'parent'. |
+			0 to: (ps at: 'length') - 1 do: [:i | parents add: (ps at: i) ].
+			entry at: 'oid' put: (e at: 'oid').
+			entry at: 'author' put: (a at: 'name').
+			entry at: 'email' put: (a at: 'email').
+			entry at: 'timestamp' put: (a at: 'timestamp').
+			entry at: 'parents' put: parents.
+			entry at: 'message' put: (c at: 'message').
+			^entry
+		)
+		public fetch: url <String> branch: branch <String> token: token <String | UndefinedObject> ^<Promise> = (
+			(* Fetch branch from url into refs/remotes/origin/branch. *)
+			
+			^settle: [
+					| o = remoteOptions: url token: token. |
+					o at: 'ref' put: branch.
+					o at: 'singleBranch' put: true.
+					git fetch: o
+				]
+				mapping: [:r | nil ]
+		)
+		public filesAt: sha <String> ^<Promise[List]> = (
+			^settle: [
+					| o = options. |
+					o at: 'ref' put: sha.
+					git listFiles: o
+				]
+				mapping: [:arr | listOf: arr ]
+		)
+		public filesUnder: relative <String> ^<Promise[List]> = (
+			(* The files under relative ('' for the whole working tree), outside .git, by their paths relative to the repository: none if there is no such directory. *)
+			
+			| r = Resolver new. out = List new. |
+			Promise when: (collect: (relative isEmpty ifTrue: [ dir ]
+						ifFalse: [ dir , '/' , relative ])
+					prefix: (relative isEmpty ifTrue: [ '' ] ifFalse: [ relative , '/' ])
+					into: out)
+				fulfilled: [:done | fulfillQuietly: r with: out ]
+				broken: [:why | breakQuietly: r with: why ].
+			^r promise
+		)
+		fsPromises = (
+			^fs at: 'promises'
+		)
+		git = (
+			^global at: #git
+		)
+		public init ^<Promise> = (
+			^Promise when: (mkdirs: dir)
+				fulfilled: [:made |
+					settle: [
+							| o = options. |
+							o at: 'defaultBranch' put: 'main'.
+							git init: o
+						]
+						mapping: [:r | nil ]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		isDirectoryPath: path <String> ^<Promise[Boolean]> = (
+			| r = Resolver new. |
+			promise: (fsPromises stat: path)
+				then: [:stats |
+					fulfillQuietly: r with: (stats at: 'type') = 'dir'.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: false.
+					nil
+				].
+			^r promise
+		)
+		public isEmpty: relative <String> ^<Promise[Boolean]> = (
+			^Promise when: (filesUnder: relative)
+				fulfilled: [:files | files isEmpty ]
+				broken: [:why | Promise broken: why ]
+		)
+		public isInitialized ^<Promise[Boolean]> = (
+			^isDirectoryPath: dir , '/.git'
+		)
+		jsArrayOf: list = (
+			| a = (global at: #Array) new. |
+			list do: [:each | a push: each ].
+			^a
+		)
+		listOf: arr = (
+			| out = List new. |
+			0 to: (arr at: 'length') - 1 do: [:i | out add: (arr at: i) ].
+			^out
+		)
+		public log ^<Promise[List]> = (
+			^logWith: options
+		)
+		public logFrom: ref <String> depth: n <Integer> ^<Promise[List]> = (
+			| r = Resolver new. o = options. |
+			o at: 'ref' put: ref.
+			o at: 'depth' put: n.
+			promise: (git log: o)
+				then: [:entries |
+					| out = List new. |
+					0 to: (entries at: 'length') - 1
+						do: [:i | out add: ((entries at: i) at: 'oid') ].
+					fulfillQuietly: r with: out.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: List new.
+					nil
+				].
+			^r promise
+		)
+		public logOf: path <String> ^<Promise[List]> = (
+			(* The commits that touched path, newest first, as git log -- path lists them: also when HEAD no longer has it (isomorphic-git's force). *)
+			
+			| o = options. |
+			o at: 'filepath' put: path.
+			o at: 'force' put: true.
+			^logWith: o
+		)
+		logWith: o ^<Promise[List]> = (
+			(* The log, newest first: none before the first commit (isomorphic-git rejects then). *)
+			
+			| r = Resolver new. |
+			promise: (git log: o)
+				then: [:entries |
+					| out = List new. |
+					0 to: (entries at: 'length') - 1
+						do: [:i | out add: (entryOf: (entries at: i)) ].
+					fulfillQuietly: r with: out.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: List new.
+					nil
+				].
+			^r promise
+		)
+		messageOf: e = (
+			^[ e messageText isNil ifTrue: [ e printString ] ifFalse: [ e messageText ] ] on: Exception
+				do: [:e2 | 'an error' ]
+		)
+		mkdirEach: paths <List[String]> ^<Promise> = (
+			| r = Resolver new. next |
+			paths isEmpty ifTrue: [ ^Promise fulfilled: nil ].
+			next:: paths removeFirst.
+			promise: (fsPromises mkdir: next)
+				then: [:x |
+					fulfillQuietly: r with: nil.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^Promise when: r promise
+				fulfilled: [:x | mkdirEach: paths ]
+				broken: [:why | Promise broken: why ]
+		)
+		mkdirs: path <String> ^<Promise> = (
+			(* Make the directory path and the ones it is in, one after another (LightningFS makes one at a time); one that exists already is no failure. *)
+			
+			| parts acc |
+			parts:: List new.
+			acc:: ''.
+			(path findTokens: '/') do: [:part |
+					acc:: acc , '/' , part.
+					parts add: acc
+				].
+			^mkdirEach: parts
+		)
+		options = (
+			| o = (global at: #Object) new. |
+			o at: 'fs' put: fs.
+			o at: 'dir' put: dir.
+			^o
+		)
+		public push: url <String> branch: branch <String> force: force <Boolean> token: token <String | UndefinedObject> ^<Promise> = (
+			^settle: [
+					| o = remoteOptions: url token: token. |
+					o at: 'ref' put: branch.
+					o at: 'force' put: force.
+					git push: o
+				]
+				mapping: [:result |
+					(result at: 'ok') = true ifFalse: [
+							Error signal: 'push to ' , url , ' was refused: ' , ((global at: #JSON) stringify: result)
+						].
+					nil
+				]
+		)
+		public readFile: path <String> ^<Promise[String | UndefinedObject]> = (
+			| r = Resolver new. o = (global at: #Object) new. |
+			o at: 'encoding' put: 'utf8'.
+			promise: (fsPromises readFile: dir , '/' , path with: o)
+				then: [:text |
+					fulfillQuietly: r with: text.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^r promise
+		)
+		public readFile: path <String> at: sha <String> ^<Promise[String | UndefinedObject]> = (
+			| r = Resolver new. o = options. |
+			o at: 'oid' put: sha.
+			o at: 'filepath' put: path.
+			promise: (git readBlob: o)
+				then: [:result |
+					fulfillQuietly: r
+						with: ((global at: #TextDecoder) new decode: (result at: 'blob')).
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^r promise
+		)
+		remoteOptions: url <String> token: token <String | UndefinedObject> = (
+			| o = options. |
+			o at: 'http' put: (global at: #GitHttp).
+			o at: 'url' put: url.
+			o at: 'corsProxy' put: '/_ns/git'.
+			auth: o token: token.
+			^o
+		)
+		public remove: paths <List[String]> ^<Promise> = (
+			| r = Resolver new. left ::= paths size. |
+			left = 0 ifTrue: [ ^Promise fulfilled: nil ].
+			paths do: [:p |
+					| o = options. |
+					o at: 'filepath' put: p.
+					promise: (git remove: o)
+						then: [:x |
+							left:: left - 1.
+							left = 0 ifTrue: [ fulfillQuietly: r with: nil ].
+							nil
+						]
+						onError: [:e |
+							breakQuietly: r with: 'Could not remove ' , p , ': ' , (describeJS: e).
+							nil
+						]
+				].
+			^r promise
+		)
+		public removeAll ^<Promise> = (
+			(* Remove the whole working tree and repository (the store itself stays, empty). *)
+			
+			^removeTree: dir
+		)
+		removeEach: names <List[String]> in: path <String> ^<Promise> = (
+			| name |
+			names isEmpty ifTrue: [ ^Promise fulfilled: nil ].
+			name:: names removeFirst.
+			^Promise when: (removeTree: path , '/' , name)
+				fulfilled: [:done | removeEach: names in: path ]
+				broken: [:why | Promise broken: why ]
+		)
+		public removeFile: path <String> ^<Promise> = (
+			| r = Resolver new. |
+			promise: (fsPromises unlink: dir , '/' , path)
+				then: [:x |
+					fulfillQuietly: r with: nil.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^r promise
+		)
+		removeTree: path <String> ^<Promise> = (
+			(* Remove path: a file, or a directory with everything in it. *)
+			
+			^Promise when: (isDirectoryPath: path)
+				fulfilled: [:isDir |
+					isDir ifTrue: [
+							| r = Resolver new. |
+							promise: (fsPromises readdir: path)
+								then: [:entries |
+									| names = List new. |
+									0 to: (entries at: 'length') - 1 do: [:i | names add: (entries at: i) ].
+									Promise when: (removeEach: names in: path)
+										fulfilled: [:done |
+											promise: (fsPromises rmdir: path)
+												then: [:x |
+													fulfillQuietly: r with: nil.
+													nil
+												]
+												onError: [:e |
+													breakQuietly: r with: (describeJS: e).
+													nil
+												]
+										]
+										broken: [:why | breakQuietly: r with: why ].
+									nil
+								]
+								onError: [:e |
+									breakQuietly: r with: (describeJS: e).
+									nil
+								].
+							r promise
+						]
+						ifFalse: [
+							| r = Resolver new. |
+							promise: (fsPromises unlink: path)
+								then: [:x |
+									fulfillQuietly: r with: nil.
+									nil
+								]
+								onError: [:e |
+									fulfillQuietly: r with: nil.
+									nil
+								].
+							r promise
+						]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		public resolveRef: ref <String> ^<Promise[String | UndefinedObject]> = (
+			| r = Resolver new. o = options. |
+			o at: 'ref' put: ref.
+			promise: (git resolveRef: o)
+				then: [:sha |
+					fulfillQuietly: r with: sha.
+					nil
+				]
+				onError: [:e |
+					fulfillQuietly: r with: nil.
+					nil
+				].
+			^r promise
+		)
+		settle: makeJSPromise <[Alien]> mapping: map <[:Alien | Object]> ^<Promise> = (
+			(* A promise of map's value for what the JavaScript promise makeJSPromise answers settles with (map may answer a promise, or break one), broken with what went wrong, as a reason a person can read. *)
+			
+			| r = Resolver new. |
+			[
+				promise: makeJSPromise value
+					then: [:v |
+						[ fulfillQuietly: r with: (map value: v) ] on: Exception
+							do: [:e | breakQuietly: r with: (messageOf: e) ].
+						nil
+					]
+					onError: [:e |
+						breakQuietly: r with: (describeJS: e).
+						nil
+					]
+			] on: Exception do: [:e | breakQuietly: r with: (messageOf: e) ].
+			^r promise
+		)
+		public writeFile: path <String> contents: text <String> ^<Promise> = (
+			| full slash |
+			full:: dir , '/' , path.
+			slash:: full size.
+			[ slash > 0 and: [ 47 ~= (full at: slash) ] ] whileTrue: [ slash:: slash - 1 ].
+			^Promise when: (mkdirs: (full copyFrom: 1 to: slash - 1))
+				fulfilled: [:made |
+					settle: [ fsPromises writeFile: full with: text ] mapping: [:x | nil ]
+				]
+				broken: [:why | Promise broken: why ]
+		)
+		public writeRef: ref <String> to: sha <String> ^<Promise> = (
+			^settle: [
+					| o = options. |
+					o at: 'ref' put: ref.
+					o at: 'value' put: sha.
+					o at: 'force' put: true.
+					git writeRef: o
+				]
+				mapping: [:r | nil ]
+		)
+	) : ()
+	public class GitService new = (
+		(* The host's git service in the browser (HOST_GIT_SERVICE_DESIGN_2026-12-10.md): isomorphic-git over LightningFS stores, kept in the browser (IndexedDB) under the names the IDE has always used, so that its drafts and clones carry over. A repository at a path on disk is the native host's alone. *)
+		
+		|
+			private stores = Map new.
+		|
+	) (
+		public drafts ^<GitRepository> = (
+			^repositoryInStore: 'newspeak-ide-drafts' dir: '/drafts'
+		)
+		public opensCheckouts ^<Boolean> = (
+			(* Whether repositoryAt: opens an existing checkout, by its path: not in the browser, whose repositories are named (repositoryNamed:). *)
+			
+			^false
+		)
+		public repositoryAt: path <String> = (
+			^Error signal: 'A repository at a path (' , path , ') is the native host''s alone; in the browser, repositories are named (repositoryNamed:)'
+		)
+		repositoryInStore: storeName <String> dir: d <String> = (
+			(* One LightningFS per store, made once: two on the same store would race over its lock. *)
+			
+			| fs |
+			fs:: stores at: storeName ifAbsent: [ nil ].
+			fs isNil ifTrue: [
+					fs:: (global at: #LightningFS) new: storeName.
+					stores at: storeName put: fs
+				].
+			^GitRepository store: storeName dir: d fs: fs
+		)
+		public repositoryNamed: name <String> ^<GitRepository> = (
+			^repositoryInStore: 'newspeak-repo-' , name dir: '/work'
 		)
 	) : ()
 	public class Performer new = (
@@ -444,11 +1020,6 @@ class Host usingPlatform: p = (
 				^'http://localhost:8080'
 			].
 		^raw
-	)
-	public draftsRepository = (
-		(* None: in the browser the IDE keeps its drafts repository itself, with isomorphic-git (NativeHost's is real git). *)
-		
-		^nil
 	)
 	ensureProbe = (
 		(* Fetch /_ns/config once, on first use: the page origin first (the contract), the dev front door second. Every failure path converges on finishProbe with configAlien still nil - fail closed, never an error. *)
