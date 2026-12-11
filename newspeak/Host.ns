@@ -19,7 +19,7 @@ class Host usingPlatform: p = (
 	lazy private settingsStore ::= (* Every consumer's settings in the image, as pairs {full name. value}, a tuple replaced on each change: a lazy slot sees only the module's slots, none of which gives a collection class, and an eager one could not be added to a live module. *) {}.
 	lazy public zip = (* The zip service (ZipService): JSZip's, as every host gives one (NativeHost's is the Zip module). *) ZipService new.
 	public class Fetcher new = (
-		(* An attenuated web-read capability: hand an application this object instead of platform js. It can GET a URL and nothing else. Results are Newspeak promises - fulfilled with the response body text, broken with a legible reason. *)
+		(* An attenuated web-read capability: hand an application this object instead of platform js. It can GET a URL and nothing else. Results are Newspeak promises - fulfilled with the response body text, broken with a legible reason. Request headers are a list of {name. value} pairs, on every host (NativeHost's fetcher takes the same). *)
 		
 	) (
 		public fetchBytes: url <String> ^<Promise> = (
@@ -29,7 +29,7 @@ class Host usingPlatform: p = (
 			
 			^fetchBytesFor: url
 		)
-		public fetchBytes: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> ^<Promise> = (
+		public fetchBytes: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> ^<Promise> = (
 			(* As fetchBytes:, with request headers. *)
 			
 			^fetchBytesFor: url headers: hdrs
@@ -37,7 +37,7 @@ class Host usingPlatform: p = (
 		public fetchText: url <String> ^<Promise> = (
 			^fetchTextFor: url
 		)
-		public fetchText: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> ^<Promise> = (
+		public fetchText: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> ^<Promise> = (
 			(* As fetchText:, with request headers - enough to reach an endpoint
 	   behind an API key without handing the application platform js. On the
 	   Croquet host this same message coordinates the fetch across clients;
@@ -45,7 +45,7 @@ class Host usingPlatform: p = (
 			
 			^fetchTextFor: url headers: hdrs
 		)
-		public fetchText: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> body: body <String | UndefinedObject> ^<Promise> = (
+		public fetchText: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> body: body <String | UndefinedObject> ^<Promise> = (
 			(* POST body to url and answer the response text. The capability is no
 	   longer read-only once this exists, which is deliberate and narrow: a
 	   model completion is a POST, and routing it through here is what lets
@@ -470,13 +470,13 @@ class Host usingPlatform: p = (
 	fetchBytesFor: url <String> ^<Promise> = (
 		^fetchBytesFor: url headers: nil
 	)
-	fetchBytesFor: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> ^<Promise> = (
+	fetchBytesFor: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> ^<Promise> = (
 		| r |
 		r:: Resolver new.
 		startFetch: url headers: hdrs bytes: true resolver: r.
 		^r promise
 	)
-	fetchOptionsForHeaders: hdrs <Alien[JSObject] | UndefinedObject> ^<Alien[JSObject] | UndefinedObject> = (
+	fetchOptionsForHeaders: hdrs <List[{String. String}] | UndefinedObject> ^<Alien[JSObject] | UndefinedObject> = (
 		(* A GET options object carrying hdrs, or nil when there are none - in which
 	   case the caller does the bare one-argument fetch it always did. Kept
 	   separate so the plain and the coordinated host build the request
@@ -484,7 +484,7 @@ class Host usingPlatform: p = (
 		
 		^fetchOptionsForHeaders: hdrs body: nil
 	)
-	fetchOptionsForHeaders: hdrs <Alien[JSObject] | UndefinedObject> body: body <String | UndefinedObject> ^<Alien[JSObject] | UndefinedObject> = (
+	fetchOptionsForHeaders: hdrs <List[{String. String}] | UndefinedObject> body: body <String | UndefinedObject> ^<Alien[JSObject] | UndefinedObject> = (
 		(* As fetchOptionsForHeaders:, and POST when there is a body. Nil for
 	   neither, so the caller does the bare one-argument fetch it always did. *)
 		
@@ -492,20 +492,20 @@ class Host usingPlatform: p = (
 		(hdrs isNil and: [ body isNil ]) ifTrue: [ ^nil ].
 		options:: (global at: #Object) new.
 		options at: 'method' put: (body isNil ifTrue: [ 'GET' ] ifFalse: [ 'POST' ]).
-		hdrs isNil ifFalse: [ options at: 'headers' put: hdrs ].
+		hdrs isNil ifFalse: [ options at: 'headers' put: (jsHeadersFrom: hdrs) ].
 		body isNil ifFalse: [ options at: 'body' put: body ].
 		^options
 	)
 	fetchTextFor: url <String> ^<Promise> = (
 		^fetchTextFor: url headers: nil
 	)
-	fetchTextFor: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> ^<Promise> = (
+	fetchTextFor: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> ^<Promise> = (
 		| r |
 		r:: Resolver new.
 		startFetch: url headers: hdrs resolver: r.
 		^r promise
 	)
-	fetchTextFor: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> body: body <String | UndefinedObject> ^<Promise> = (
+	fetchTextFor: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> body: body <String | UndefinedObject> ^<Promise> = (
 		| r |
 		r:: Resolver new.
 		startFetch: url headers: hdrs body: body bytes: false resolver: r.
@@ -530,6 +530,13 @@ class Host usingPlatform: p = (
 	isSuccessStatus: status ^<Boolean> = (
 		status isNil ifTrue: [ ^false ].
 		^status >= 200 and: [ status < 400 ]
+	)
+	jsHeadersFrom: hdrs <List[{String. String}]> ^<Alien[JSObject]> = (
+		(* The request headers hdrs, {name. value} pairs as every host's fetcher takes them, as the object the browser's fetch takes. *)
+		
+		| o = (global at: #Object) new. |
+		hdrs do: [:pair | o at: (pair at: 1) put: (pair at: 2) ].
+		^o
 	)
 	pageOriginIsLoopback ^<Boolean> = (
 		(* Is the page this image was served to itself on loopback? Answers false
@@ -651,7 +658,7 @@ class Host usingPlatform: p = (
 				nil
 			]
 	)
-	startFetch: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> body: body <String | UndefinedObject> bytes: wantBytes <Boolean> resolver: r <Resolver> = (
+	startFetch: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> body: body <String | UndefinedObject> bytes: wantBytes <Boolean> resolver: r <Resolver> = (
 		(* The canonical request. Reads the response as bytes when wantBytes and as
 	   text otherwise; POSTs when there is a body. Only the settle step differs
 	   between the readings; the request itself is built in one place. *)
@@ -677,10 +684,10 @@ class Host usingPlatform: p = (
 				nil
 			]
 	)
-	startFetch: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> bytes: wantBytes <Boolean> resolver: r <Resolver> = (
+	startFetch: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> bytes: wantBytes <Boolean> resolver: r <Resolver> = (
 		^startFetch: url headers: hdrs body: nil bytes: wantBytes resolver: r
 	)
-	startFetch: url <String> headers: hdrs <Alien[JSObject] | UndefinedObject> resolver: r <Resolver> = (
+	startFetch: url <String> headers: hdrs <List[{String. String}] | UndefinedObject> resolver: r <Resolver> = (
 		(* As startFetch:resolver:, with request headers. *)
 		
 		^startFetch: url headers: hdrs bytes: false resolver: r
