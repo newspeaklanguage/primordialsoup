@@ -15,8 +15,32 @@ class JSON usingPlatform: platform = (
 			size <Integer> = string size.
 		|
 	) (
+		addCodePoint: cp <Integer> to: result = (
+			(* The UTF-8 bytes of the code point cp. *)
+			
+			cp < 16r80 ifTrue: [ ^result addByte: cp ].
+			cp < 16r800 ifTrue: [
+					result addByte: 16rC0 + (cp >> 6).
+					^result addByte: 16r80 + (cp & 16r3F)
+				].
+			cp < 16r10000 ifTrue: [
+					result addByte: 16rE0 + (cp >> 12).
+					result addByte: 16r80 + (cp >> 6 & 16r3F).
+					^result addByte: 16r80 + (cp & 16r3F)
+				].
+			result addByte: 16rF0 + (cp >> 18).
+			result addByte: 16r80 + (cp >> 12 & 16r3F).
+			result addByte: 16r80 + (cp >> 6 & 16r3F).
+			result addByte: 16r80 + (cp & 16r3F)
+		)
 		error: message = (
 			^Error signal: message
+		)
+		hexValueOf: byte <Integer> ^<Integer | UndefinedObject> = (
+			(byte >= 16r30 and: [ byte <= 16r39 ]) ifTrue: [ ^byte - 16r30 ].
+			(byte >= 16r41 and: [ byte <= 16r46 ]) ifTrue: [ ^byte - 16r37 ].
+			(byte >= 16r61 and: [ byte <= 16r66 ]) ifTrue: [ ^byte - 16r57 ].
+			^nil
 		)
 		isDigit: byte = (
 			16r30 <= byte ifTrue: [ 16r39 >= byte ifTrue: [ ^true ] ].
@@ -89,6 +113,22 @@ class JSON usingPlatform: platform = (
 						]
 				].
 			^error: 'value expected'
+		)
+		parseHex4 ^<Integer> = (
+			(* The four hexadecimal digits after the u of a \u escape, at position (the u); position is left on the last of them. *)
+			
+			| value |
+			value:: 0.
+			1 to: 4
+				do: [:k |
+					| digit |
+					position:: 1 + position.
+					position <= size ifFalse: [ ^error: 'end of string expected' ].
+					digit:: hexValueOf: (string at: position).
+					digit isNil ifTrue: [ ^error: 'bad unicode escape' ].
+					value:: value * 16 + digit
+				].
+			^value
 		)
 		parseList = (
 			(* "[" (value ("," value)* )? "]" *)
@@ -243,8 +283,13 @@ class JSON usingPlatform: platform = (
 			byte:: string at: position.
 			result:: StringBuilder new.
 			[ 16r22 = byte ] whileFalse: [
-					result addByte: (16r5C = byte ifTrue: [ parseEscapedCharacter ]
-							ifFalse: [ byte ]).
+					(16r5C = byte and: [
+							position < size and: [ 16r75 = (string at: 1 + position) ]
+						]) ifTrue: [ parseUnicodeEscapeInto: result ]
+						ifFalse: [
+							result addByte: (16r5C = byte ifTrue: [ parseEscapedCharacter ]
+									ifFalse: [ byte ])
+						].
 					position:: 1 + position.
 					position <= size ifFalse: [ ^error: 'end of string expected' ].
 					byte:: string at: position
@@ -266,6 +311,29 @@ class JSON usingPlatform: platform = (
 						]
 				].
 			^error: 'value expected'
+		)
+		parseUnicodeEscapeInto: result = (
+			(* A \u escape, at position (the backslash), added to result as UTF-8: a code point, or, for a high surrogate followed by a \u low one, the pair's; a surrogate without its partner is U+FFFD. position is left on the escape's last digit. *)
+			
+			| cp low |
+			position:: 1 + position.
+			cp:: parseHex4.
+			(cp >= 16rDC00 and: [ cp <= 16rDFFF ]) ifTrue: [
+					^addCodePoint: 16rFFFD to: result
+				].
+			(cp >= 16rD800 and: [ cp <= 16rDBFF ]) ifFalse: [
+					^addCodePoint: cp to: result
+				].
+			(position + 6 <= size and: [
+					16r5C = (string at: 1 + position) and: [ 16r75 = (string at: 2 + position) ]
+				]) ifFalse: [ ^addCodePoint: 16rFFFD to: result ].
+			position:: 2 + position.
+			low:: parseHex4.
+			(low >= 16rDC00 and: [ low <= 16rDFFF ]) ifFalse: [
+					addCodePoint: 16rFFFD to: result.
+					^addCodePoint: low to: result
+				].
+			addCodePoint: 16r10000 + (cp - 16rD800 * 16r400) + (low - 16rDC00) to: result
 		)
 		public parseValue = (
 			| byte |
@@ -292,6 +360,9 @@ class JSON usingPlatform: platform = (
 			builder <StringBuilder> = b.
 		|
 	) (
+		hexDigit: n <Integer> ^<Integer> = (
+			^n < 10 ifTrue: [ 16r30 + n ] ifFalse: [ 16r61 + n - 10 ]
+		)
 		writeCharacter: byte = (
 			16r22 = byte ifTrue: [
 					^builder addByte: 16r5C;
@@ -341,6 +412,13 @@ class JSON usingPlatform: platform = (
 				].
 			
 			(* \t *)
+			byte < 16r20 ifTrue: [
+					builder add: '\u00'.
+					builder addByte: (hexDigit: byte >> 4).
+					^builder addByte: (hexDigit: byte & 16rF)
+				].
+			
+			(* other control characters, which JSON does not allow raw *)
 			^builder addByte: byte
 		)
 		writeList: list = (
