@@ -1,5 +1,9 @@
 # Primordial Soup
 
+This fork is now retired. The Newspeak reference implementation is now the Eurasia VM. See
+
+https://github.com/newspeaklanguage/eurasia
+
 A bootstrapped implementation of [Newspeak](http://newspeaklanguage.org) for experimenting with concurrency.
 
 For technical details, see [design.md](docs/design.md).
